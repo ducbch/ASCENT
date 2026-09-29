@@ -25,7 +25,10 @@ LinkingTo:
 Suggests:
     fastglm,
     MASS,
-    boot
-SystemRequirements: GNU make, bedtools, C++11
+    boot,
+    testthat (>= 3.0.0)
+SystemRequirements: GNU make, bedtools, C++11; for gpu = TRUE, Python (>= 3.9)
+    with jax and a CUDA plugin (e.g. pip install "jax[cuda12]")
+Config/testthat/edition: 3
 RoxygenNote: 7.3.2
 Encoding: UTF-8

@@ -1,0 +1,4 @@
+run,hardware,cores_or_gpu,bootstrap,wall_sec,npairs
+gpu_fixed50k,NVIDIA L40 (float64),1 GPU,fixed 50k all pairs,256.2,1800
+cpu_fixed50k,CPU,8 cores,fixed 50k all pairs,39368.76,1800
+cpu_adaptive,CPU,8 cores,adaptive (100..50k),597.076,1800

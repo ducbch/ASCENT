@@ -545,6 +545,96 @@ CreateASCENTObj <- setClass(
 )
 
 
+#' GPU bootstrap for the Wald test (fixed replicates, JAX backend)
+#'
+#' Fills \code{boot_basic_p} for a set of passing pairs by running the bootstrap
+#' on a GPU. The observed per-pair GLM fit (\code{beta}/\code{se}/\code{z}/\code{p})
+#' comes from the C++ engine; this routine only refits each pair's observed model
+#' once in R to obtain the full coefficient vector (bootstrap warm start) and the
+#' fixed negative-binomial dispersion, writes the designs to a temporary
+#' directory, and shells out to \code{inst/python/ascent_gpu_bootstrap.py} (which
+#' requires \code{jax} with a CUDA plugin). Unlike the adaptive CPU schedule,
+#' every pair uses the same \code{gpu_R} replicates.
+#'
+#' @param res data.frame of passing pairs (needs \code{gene}, \code{peak}).
+#' @param rna_sub,atac_sub Feature-subset dgCMatrix (genes/peaks x cells).
+#' @param cov_mat Numeric covariate matrix (cells x covariates), cell order.
+#' @param cell_mask Logical vector selecting the cells for this cell type.
+#' @param binarize Logical. Binarize the ATAC peak (matches \code{bin}).
+#' @param regr "poisson" or "negbin".
+#' @param gpu_R Integer. Bootstrap replicates per pair.
+#' @param gpu_python Character. Path to a Python interpreter with \code{jax}.
+#' @param ncores Integer. Cores for the per-pair observed refits.
+#'
+#' @return Numeric vector of \code{boot_basic_p}, aligned to \code{res} rows
+#'   (\code{NA} where the observed refit failed).
+#' @noRd
+.ascent_gpu_bootstrap <- function(res, rna_sub, atac_sub, cov_mat, cell_mask,
+                                  binarize, regr, gpu_R, gpu_python, ncores) {
+  py_script <- system.file("python", "ascent_gpu_bootstrap.py", package = "ASCENT")
+  if (!nzchar(py_script)) {
+    py_script <- file.path("inst", "python", "ascent_gpu_bootstrap.py")  # dev (load_all)
+  }
+  if (!file.exists(py_script)) stop("GPU backend not found: ascent_gpu_bootstrap.py")
+  if (regr == "negbin" && !requireNamespace("MASS", quietly = TRUE)) {
+    stop("gpu = TRUE with regr = 'negbin' needs the 'MASS' package (Suggests).")
+  }
+
+  cells <- which(as.logical(cell_mask))
+  n  <- length(cells)
+  Cm <- cov_mat[cells, , drop = FALSE]
+  colnames(Cm) <- paste0("cov", seq_len(ncol(Cm)))     # formula-safe names
+  storage.mode(Cm) <- "double"
+  ncov <- ncol(Cm)
+  form <- stats::as.formula(
+    paste("y ~ .atac", if (ncov) paste("+", paste(colnames(Cm), collapse = " + ")) else ""))
+  np <- nrow(res)
+
+  ## observed fit per pair -> full beta_hat + fixed theta, plus y and binarized peak
+  fit_one <- function(i) {
+    y <- as.numeric(rna_sub[res$gene[i], cells])
+    a <- as.numeric(atac_sub[res$peak[i], cells]); if (binarize) a[a > 0] <- 1
+    dat <- data.frame(y = y, .atac = a, Cm)
+    if (regr == "poisson") {
+      fit <- tryCatch(stats::glm(form, family = stats::poisson(), data = dat),
+                      error = function(e) NULL)
+      if (is.null(fit)) return(list(y = y, a = a, beta = rep(NA_real_, ncov + 2L), theta = 0))
+      list(y = y, a = a, beta = unname(stats::coef(fit)), theta = 0)
+    } else {
+      fit <- tryCatch(MASS::glm.nb(form, data = dat), error = function(e) NULL)
+      if (is.null(fit)) return(list(y = y, a = a, beta = rep(NA_real_, ncov + 2L), theta = 1))
+      list(y = y, a = a, beta = unname(stats::coef(fit)), theta = fit$theta)
+    }
+  }
+  fits <- parallel::mclapply(seq_len(np), fit_one, mc.cores = max(1L, as.integer(ncores)))
+
+  Y  <- do.call(rbind, lapply(fits, `[[`, "y"))
+  A  <- do.call(rbind, lapply(fits, `[[`, "a"))
+  B  <- do.call(rbind, lapply(fits, `[[`, "beta"))     # np x (ncov+2)
+  th <- vapply(fits, `[[`, numeric(1), "theta")
+
+  ## stage inputs + run the GPU backend
+  d <- file.path(tempdir(), paste0("ascent_gpu_", as.integer(stats::runif(1, 1, 1e9))))
+  dir.create(d, showWarnings = FALSE, recursive = TRUE)
+  on.exit(unlink(d, recursive = TRUE), add = TRUE)
+  utils::write.table(Cm, file.path(d, "C.csv"),    sep = ",", row.names = FALSE, col.names = FALSE)
+  utils::write.table(Y,  file.path(d, "Y.csv"),    sep = ",", row.names = FALSE, col.names = FALSE)
+  utils::write.table(A,  file.path(d, "ATAC.csv"), sep = ",", row.names = FALSE, col.names = FALSE)
+  utils::write.table(cbind(B, theta = th), file.path(d, "params.csv"),
+                     sep = ",", row.names = FALSE, col.names = FALSE)
+
+  status <- system2(gpu_python,
+    args = c(shQuote(py_script), "--dir", shQuote(d),
+             "--R", as.integer(gpu_R), "--regr", regr),
+    stdout = "", stderr = "")
+  if (status != 0 || !file.exists(file.path(d, "boot_p.csv"))) {
+    stop("GPU bootstrap failed (python '", gpu_python, "', exit ", status,
+         "). Ensure it has jax + a CUDA plugin installed.")
+  }
+  as.numeric(readLines(file.path(d, "boot_p.csv")))
+}
+
+
 # ================================================================
 # MAIN ALGORITHM
 # ================================================================
@@ -604,6 +694,18 @@ CreateASCENTObj <- setClass(
 #'   \code{FALSE}, skip the bootstrap (much faster): Wald returns only the
 #'   asymptotic p-value, and the score test returns only its analytic
 #'   \code{score_p} with \code{boot_p = NA}.
+#' @param gpu Logical. If \code{TRUE}, run the Wald bootstrap on a GPU via the
+#'   JAX backend (\code{inst/python/ascent_gpu_bootstrap.py}) instead of the C++
+#'   adaptive schedule. The observed GLM fit still runs on the CPU; only the
+#'   bootstrap moves to the GPU, and it uses a \emph{fixed} \code{gpu_R}
+#'   replicates for every pair. Only applies to \code{test = "wald"} with
+#'   \code{bootstrap = TRUE} and \code{method = "rcpp"} (otherwise ignored with a
+#'   message). Requires a Python interpreter with \code{jax} and a CUDA plugin.
+#' @param gpu_R Integer. Bootstrap replicates per pair for the GPU backend
+#'   (default 50000).
+#' @param gpu_python Character. Path to the Python interpreter used for the GPU
+#'   backend (default \code{getOption("ascent.gpu_python", "python")}). Point it
+#'   at an environment where \code{jax} with CUDA is installed.
 #'
 #' @return The input ASCENT object with the \code{@@ASCENT.result} slot
 #'   populated as a \code{data.frame}. For \code{test = "wald"}: columns
@@ -647,7 +749,10 @@ ASCENT_algorithm <- function(object, celltype, ncores = 1L,
                              method = "rcpp", test = "wald",
                              bootstrap = TRUE,
                              min_pct_rna = 0.05,
-                             min_pct_atac = 0.05) {
+                             min_pct_atac = 0.05,
+                             gpu = FALSE,
+                             gpu_R = 50000L,
+                             gpu_python = getOption("ascent.gpu_python", "python")) {
 
   # ---- Validate inputs ----
   stopifnot(inherits(object, "ASCENT"))
@@ -655,6 +760,21 @@ ASCENT_algorithm <- function(object, celltype, ncores = 1L,
   regr   <- match.arg(regr, c("poisson", "negbin"))
   method <- match.arg(method, c("rcpp", "fastglm", "glm"))
   test   <- match.arg(test, c("wald", "score"))
+
+  # ---- GPU bootstrap: Wald + rcpp + bootstrap only ----
+  if (isTRUE(gpu)) {
+    if (test != "wald") {
+      message("ASCENT: gpu = TRUE accelerates the Wald bootstrap; ",
+              "test = '", test, "' runs on CPU.")
+      gpu <- FALSE
+    } else if (!bootstrap) {
+      message("ASCENT: gpu = TRUE has no effect with bootstrap = FALSE.")
+      gpu <- FALSE
+    } else if (method != "rcpp") {
+      message("ASCENT: gpu = TRUE uses the rcpp engine (requested '", method, "').")
+      method <- "rcpp"
+    }
+  }
 
   # ---- Expand categorical covariates to dummy columns ----
   meta <- object@meta.data
@@ -779,10 +899,13 @@ ASCENT_algorithm <- function(object, celltype, ncores = 1L,
     )
   } else {
     message(sprintf(
-      "ASCENT [rcpp]: %d pairs | %d cells (celltype='%s') | %s | %d threads",
-      nrow(pairs), sum(cell_mask), celltype, regr, ncores
+      "ASCENT [rcpp]: %d pairs | %d cells (celltype='%s') | %s | %d threads%s",
+      nrow(pairs), sum(cell_mask), celltype, regr, ncores,
+      if (isTRUE(gpu)) sprintf(" | GPU bootstrap (fixed %d reps)", as.integer(gpu_R)) else ""
     ))
 
+    # With gpu = TRUE, the C++ engine does the observed fit only; the fixed-R
+    # bootstrap runs on the GPU below.
     res <- ascent_process_pairs(
       rna_sparse   = rna_sub,
       atac_sparse  = atac_sub,
@@ -795,10 +918,18 @@ ASCENT_algorithm <- function(object, celltype, ncores = 1L,
       binarize     = bin,
       regr_type    = regr_int,
       ncores       = as.integer(ncores),
-      skip_bootstrap = !bootstrap,
+      skip_bootstrap = if (isTRUE(gpu)) TRUE else !bootstrap,
       min_pct_rna  = min_pct_rna,
       min_pct_atac = min_pct_atac
     )
+
+    if (isTRUE(gpu) && nrow(res) > 0) {
+      res$boot_basic_p <- .ascent_gpu_bootstrap(
+        res, rna_sub, atac_sub, cov_mat, cell_mask,
+        binarize = bin, regr = regr, gpu_R = as.integer(gpu_R),
+        gpu_python = gpu_python, ncores = ncores
+      )
+    }
   }
 
   object@ASCENT.result <- res

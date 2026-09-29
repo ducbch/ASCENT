@@ -260,6 +260,34 @@ result <- ASCENT_algorithm(obj, celltype = "CD14 Mono", ncores = 8L,
 
 ---
 
+## GPU Acceleration
+
+The slowest part of the Wald workflow is the bootstrap. Because every bootstrap replicate of a pair shares the same design and response and differs only in the resample weights, a pair's bootstrap is a **batch of weighted GLM refits** — which maps naturally onto a GPU. ASCENT includes a GPU backend (JAX) that runs the whole bootstrap as one batched, warm-started IRLS:
+
+```r
+# Point ASCENT at a Python that has jax installed (once per session)
+options(ascent.gpu_python = "/path/to/env/bin/python")   # or pass gpu_python =
+
+# Run the bootstrap on a GPU (fixed 50,000 replicates per pair)
+result <- ASCENT_algorithm(obj, celltype = "CD14 Mono",
+                           regr = "negbin", test = "wald",
+                           bootstrap = TRUE, gpu = TRUE)   # gpu_R = 50000L
+```
+
+> **Note on the schedule.** The CPU engine uses an **adaptive** bootstrap (100 → 50,000 replicates, stopping early for clearly-null pairs) — this is the schedule behind every other benchmark in this README. The GPU backend instead runs a **fixed 50,000 replicates on every pair**: uniform work with no divergent control flow is what makes the GPU efficient, and it gives full-resolution p-values everywhere. The comparisons below are therefore **fixed 50k on all 1,800 pairs** for *both* CPU and GPU (equal work).
+
+**Accuracy.** On 1,800 CD14 Mono pairs (negative binomial), the GPU bootstrap p-values match the CPU engine at the same 50,000 replicates to Monte-Carlo sampling error (Pearson *r* = 0.998, slope = 1.01 on −log₁₀; 99.8% agreement on significance calls). Two GPU runs with different random seeds differ by the same amount — i.e. the only variation is the bootstrap's intrinsic sampling noise (~1/√50000), not the hardware.
+
+![GPU vs CPU bootstrap accuracy — Negative Binomial, 1,800 pairs, fixed 50k](fig/ascent_gpu_accuracy.png)
+
+**Speed.** At equal work (fixed 50,000 replicates on all 1,800 pairs), a single GPU completes the bootstrap in **4.3 minutes** versus **10.9 hours** on 8 CPU cores — a **~154× speedup**.
+
+![Runtime: GPU vs CPU, fixed 50k bootstrap, 1,800 pairs](fig/ascent_gpu_benchmark.png)
+
+Hardware/precision: benchmarked on one **NVIDIA L40** at float64 (for parity with the CPU engine). The backend requires `jax` with a CUDA plugin; the observed GLM fit stays on the CPU and only the bootstrap runs on the GPU.
+
+---
+
 ## Credits
 
 ASCENT is developed by **Duc Nguyen** at the Lee Lab, Boston Children's Hospital.

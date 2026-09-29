@@ -38,3 +38,6 @@ slurm_*.log
 # OS
 .DS_Store
 Thumbs.db
+dev/
+__pycache__/
+*.pyc

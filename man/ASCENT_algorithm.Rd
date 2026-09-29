@@ -10,7 +10,14 @@ ASCENT_algorithm(
   ncores = 1L,
   regr = "poisson",
   bin = TRUE,
-  method = "rcpp"
+  method = "rcpp",
+  test = "wald",
+  bootstrap = TRUE,
+  min_pct_rna = 0.05,
+  min_pct_atac = 0.05,
+  gpu = FALSE,
+  gpu_R = 50000L,
+  gpu_python = getOption("ascent.gpu_python", "python")
 )
 }
 \arguments{
@@ -20,66 +27,113 @@ ASCENT_algorithm(
 \code{celltypes} column of \code{meta.data}.}
 
 \item{ncores}{Integer. Number of threads. For \code{method = "rcpp"}, this
-controls OpenMP threads parallelising across pairs. For \code{"fastglm"}
-and \code{"glm"}, this controls \code{boot::boot(parallel = "multicore")}
-cores for bootstrap replicates within each pair.}
+controls OpenMP threads parallelising across pairs (Wald) or genes
+(score). For \code{"fastglm"} and \code{"glm"} with \code{test = "wald"},
+this controls bootstrap cores.}
 
 \item{regr}{Character. Regression family: \code{"poisson"} (default) or
-\code{"negbin"}. For negative binomial, the \code{"rcpp"} and
-\code{"fastglm"} methods estimate theta once on the full data and fix it
-during bootstrap; the \code{"glm"} method re-estimates theta on every
-bootstrap replicate (matching original SCENT behaviour).}
+\code{"negbin"}.}
 
 \item{bin}{Logical. If \code{TRUE} (default), binarise ATAC counts
 (nonzero values set to 1).}
 
-\item{method}{Character. Computational engine:
+\item{method}{Character. Computational engine (Wald test only; the score
+test always uses \code{"rcpp"}):
 \describe{
-  \item{\code{"rcpp"}}{(default) Full C++/OpenMP engine. Fastest.
-    Parallelises across peak-gene pairs with IRLS GLM +
-    frequency-weighted bootstrap entirely in compiled code.}
-  \item{\code{"fastglm"}}{Pure-R fallback using the \pkg{fastglm} package
-    for GLM fitting. Bootstrap via \code{\link[boot]{boot}} with
-    multicore. Useful for validation or when C++ compilation is
-    unavailable.}
-  \item{\code{"glm"}}{Pure-R fallback using \code{\link[stats]{glm}}
-    (Poisson) or \code{\link[MASS]{glm.nb}} (NegBin). Identical to
-    original SCENT logic. Slowest — useful as ground-truth reference.}
-}}
+  \item{\code{"rcpp"}}{(default) Full C++/OpenMP engine. Fastest.}
+  \item{\code{"fastglm"}}{Pure-R reference using \pkg{fastglm} (Wald only).}
+  \item{\code{"glm"}}{Pure-R reference using base \code{glm()} /
+    \code{MASS::glm.nb()} -- the original SCENT implementation (Wald only).}
+}
+For \code{test = "score"}, \code{"fastglm"} and \code{"glm"} fall back to
+\code{"rcpp"} with a message.}
+
+\item{test}{Character. Testing strategy: \code{"wald"} (default) for
+Wald test + adaptive bootstrap, or \code{"score"} for the model-based
+score test (no bootstrap).}
+
+\item{bootstrap}{Logical. Applies to both tests. If \code{TRUE} (default),
+run the adaptive bootstrap over every pair: for \code{test = "wald"} this
+fills \code{boot_basic_p}; for \code{test = "score"} it fills \code{boot_p}
+(using the refined coefficients as the bootstrap warm start). If
+\code{FALSE}, skip the bootstrap (much faster): Wald returns only the
+asymptotic p-value, and the score test returns only its analytic
+\code{score_p} with \code{boot_p = NA}.}
+
+\item{gpu}{Logical. If \code{TRUE}, run the Wald bootstrap on a GPU via the
+JAX backend (\code{inst/python/ascent_gpu_bootstrap.py}) instead of the C++
+adaptive schedule. The observed GLM fit still runs on the CPU; only the
+bootstrap moves to the GPU, and it uses a \emph{fixed} \code{gpu_R}
+replicates for every pair. Only applies to \code{test = "wald"} with
+\code{bootstrap = TRUE} and \code{method = "rcpp"} (otherwise ignored with a
+message). Requires a Python interpreter with \code{jax} and a CUDA plugin.}
+
+\item{gpu_R}{Integer. Bootstrap replicates per pair for the GPU backend
+(default 50000).}
+
+\item{gpu_python}{Character. Path to the Python interpreter used for the GPU
+backend (default \code{getOption("ascent.gpu_python", "python")}). Point it
+at an environment where \code{jax} with CUDA is installed.}
 }
 \value{
 The input ASCENT object with the \code{@ASCENT.result} slot
-  populated as a \code{data.frame} with columns: \code{gene}, \code{peak},
-  \code{beta} (ATAC coefficient), \code{se} (standard error), \code{z}
-  (z-statistic), \code{p} (Wald p-value), and \code{boot_basic_p}
-  (empirical bootstrap p-value).
+  populated as a \code{data.frame}. For \code{test = "wald"}: columns
+  \code{gene}, \code{peak}, \code{beta}, \code{se}, \code{z}, \code{p},
+  \code{boot_basic_p} (NA when \code{bootstrap = FALSE}).
+  For \code{test = "score"}: columns \code{gene}, \code{peak},
+  \code{score_beta} (refined coefficient estimate),
+  \code{score_se}, \code{score_z}, \code{score_p} (analytic model-based),
+  \code{boot_p} (adaptive-bootstrap p for every pair when
+  \code{bootstrap = TRUE}, else \code{NA}),
+  \code{score_U}, \code{score_V}, \code{score_stat}.
 }
 \description{
 Tests for statistical association between chromatin accessibility (ATAC-seq
-peaks) and gene expression (RNA) across single cells using a GLM with
-adaptive bootstrap p-values. For each peak-gene pair in
-\code{object@peak.info}, fits a Poisson or negative binomial GLM
-regressing gene expression on peak accessibility (controlling for
-covariates), then computes an empirical p-value via the basic bootstrap
-method with an adaptive resampling schedule (100 -> 500 -> 2,500 -> 25,000
--> 50,000 replicates).
+peaks) and gene expression (RNA) across single cells using a GLM framework.
 }
 \details{
+Two testing strategies are available via the \code{test} argument:
+\describe{
+  \item{\code{"wald"}}{(default) Fits a full Poisson or NegBin GLM per
+    peak-gene pair including the peak as a predictor, then computes an
+    empirical p-value via the basic bootstrap method with an adaptive
+    resampling schedule (100 -> 500 -> 2,500 -> 25,000 -> 50,000
+    replicates).}
+    \item{\code{"score"}}{Fits a null model per gene (without the peak term),
+    then computes an analytic model-based p-value (\code{score_p}) and a
+    refined coefficient estimate for each linked peak. With
+    \code{bootstrap = TRUE} it also runs the adaptive bootstrap over every
+    pair for a robust \code{boot_p} (like the Wald test); with
+    \code{bootstrap = FALSE} it returns only the fast analytic result.
+    rcpp engine only. Supports both Poisson and negative binomial.}
+}
+
 Pairs where either the gene or peak has <= 5\% nonzero values in the
 selected cell type are excluded from the output.
 }
 \examples{
 \dontrun{
+# Wald test with bootstrap (default)
 result <- ASCENT_algorithm(
   obj,
   celltype = "CD14 Mono",
   ncores   = 8L,
   regr     = "poisson",
   bin      = TRUE,
-  method   = "rcpp"
+  method   = "rcpp",
+  test     = "wald"
 )
-res <- result@ASCENT.result
-res[order(res$boot_basic_p), ]
+
+# Score test (faster, no bootstrap)
+result <- ASCENT_algorithm(
+  obj,
+  celltype = "CD14 Mono",
+  ncores   = 8L,
+  regr     = "poisson",
+  bin      = TRUE,
+  method   = "rcpp",
+  test     = "score"
+)
 }
 
 }
