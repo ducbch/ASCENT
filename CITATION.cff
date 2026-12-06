@@ -15,9 +15,9 @@ authors:
     affiliation: "Lee Lab, Boston Children's Hospital"
     # orcid: "https://orcid.org/0000-0000-0000-0000"   # <-- ADD your ORCID
 version: 1.0.0
-date-released: "2026-08-23"                             # <-- SET to your GitHub release date (YYYY-MM-DD)
+date-released: "2026-12-06"
 license: MIT
-repository-code: "https://github.com/ducbch/ASCENT"    # <-- CONFIRM the owner/repo path
+repository-code: "https://github.com/ducbch/ASCENT"
 url: "https://github.com/ducbch/ASCENT"
 keywords:
   - single-cell multiomics
@@ -28,7 +28,7 @@ keywords:
   - cis-regulatory elements
   - Rcpp
   - OpenMP
-# doi: "10.5281/zenodo.XXXXXXX"                         # <-- ADD the Zenodo concept DOI after minting
+doi: "10.5281/zenodo.24904293"
 references:
   - type: article
     title: "Tissue-specific enhancer-gene maps from multimodal single-cell data identify causal disease alleles"

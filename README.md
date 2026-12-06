@@ -2,6 +2,8 @@
 
 **Accelerated Single-Cell ENhancer Target gene linking**
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24904293.svg)](https://doi.org/10.5281/zenodo.24904293)
+
 ASCENT is a high-performance R package for linking cis-regulatory elements (ATAC-seq peaks) to their target genes using single-cell multimodal (RNA + ATAC) data. It is a reimplementation of the [SCENT](https://github.com/immunogenomics/SCENT) algorithm in Rcpp/C++ with OpenMP parallelism, delivering **~20x faster runtime** while producing numerically identical results. Unlike the R implementations which `fork()` the entire R session for each bootstrap core (memory scales linearly with core count), ASCENT uses shared-memory OpenMP threads — memory stays constant regardless of how many cores are used.
 
 ---
@@ -257,6 +259,16 @@ This mirrors the refinement in [`fasthurdle`](https://github.com/mkanai/fasthurd
 result <- ASCENT_algorithm(obj, celltype = "CD14 Mono", ncores = 8L,
                            regr = "negbin", test = "score", bootstrap = FALSE)
 ```
+
+---
+
+## Citation
+
+If you use ASCENT, please cite both the software and the original SCENT method:
+
+> Nguyen, D. (2026). *ASCENT: Accelerated Single-Cell ENhancer-Target Gene Linking*. Zenodo. [https://doi.org/10.5281/zenodo.24904293](https://doi.org/10.5281/zenodo.24904293)
+
+> Sakaue, S., Weinand, K., Isaac, S., Dey, K.K. et al. (2024). Tissue-specific enhancer-gene maps from multimodal single-cell data identify causal disease alleles. *Nature Genetics*. [https://doi.org/10.1038/s41588-024-01682-1](https://doi.org/10.1038/s41588-024-01682-1)
 
 ---
 
